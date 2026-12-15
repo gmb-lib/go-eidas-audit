@@ -12,11 +12,40 @@ permissions:
   contents: read
 
 jobs:
+  # Test each change once. The release's own test job is skipped when an earlier push run of ci.yml already
+  # passed the suite (its `test` and `fuzz-short` jobs) on the same files: every tracked file except those
+  # ending in `.md`, the proof key computed by .github/scripts/proven.mjs, which ci.yml's suite jobs recorded in
+  # an annotation of their own check run. The lookup reads the 20 newest successful push runs of ci.yml and
+  # stops at the first match. Only a push run counts, and only one in which both suite jobs SUCCEEDED. Anything
+  # that goes wrong in the lookup means "not proven" and the test runs, even a failure of this job itself: the
+  # test runs unless the lookup positively found a proof. No base-image clause: the Go tests do not depend on
+  # an image. Note the consequence: govulncheck@latest is read when the suite last ran, not at the release.
+  proven:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      checks: read # the proof is an annotation of a check run; without this the lookup is refused and the test always runs
+    outputs:
+      found: ${{ steps.look.outputs.found }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Has this tree already passed the suite on a push?
+        id: look
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node .github/scripts/proven.mjs --jobs test,fuzz-short --no-base
+
   test:
+    needs: proven
+    # Runs unless the lookup positively found a proof; a failed lookup job is not a proof.
+    if: ${{ !cancelled() && needs.proven.outputs.found != 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -36,13 +65,19 @@ jobs:
         run: go test -race -count=1 ./...
 
   publish:
-    needs: test
+    needs: [proven, test]
+    # The test may be skipped only when `proven` succeeded and said this tree already passed the suite;
+    # otherwise it must have succeeded. Nothing is published on a failed test.
+    if: >-
+      ${{ !cancelled()
+      && ((needs.proven.result == 'success' && needs.proven.outputs.found == 'true')
+      || needs.test.result == 'success') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
