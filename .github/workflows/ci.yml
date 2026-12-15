@@ -12,12 +12,51 @@ permissions:
   contents: read
 
 jobs:
+  # Test each change once. The suite (`test` and `fuzz-short`) is skipped when an earlier push run of this
+  # workflow already passed both jobs on the same files, where "the same files" means every tracked file
+  # except those ending in `.md` (the proof key, computed by .github/scripts/proven.mjs). So a develop push,
+  # the pull request that merges it, the push of the merge and the release (release.yml asks the same
+  # question) share one proof, and a commit that changes only Markdown files does not rerun the suite. The
+  # suite jobs record the key in an annotation of their own check run; this job reads those annotations back
+  # from the 20 newest successful push runs and stops at the first match. Only a push run counts (its commit
+  # is exactly what it tested; a pull request run tests a merge commit its record does not name), and only a
+  # run in which both suite jobs SUCCEEDED; a run from before the record existed proves nothing. A manual run
+  # always runs the suite. Anything that goes wrong in this lookup means "not proven" and the suite runs,
+  # even a failure of this job itself: the suite runs unless the lookup positively found a proof. A skip is
+  # announced in the job's notice and summary. No base-image clause: the Go tests do not depend on an image.
+  proven:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      checks: read # the proof is an annotation of a check run; without this the lookup is refused and the suite always runs
+    outputs:
+      found: ${{ steps.look.outputs.found }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: No Markdown file is an input of the suite
+        run: node .github/scripts/proven.mjs --check-inputs --roots . --ext .go
+      - name: Has this change already passed the suite on a push?
+        id: look
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node .github/scripts/proven.mjs --jobs test,fuzz-short --no-base
+
   test:
+    needs: proven
+    # Runs unless the lookup positively found a proof; a failed lookup job is not a proof.
+    if: ${{ !cancelled() && needs.proven.outputs.found != 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      # Record what this run proves, for the `proven` job of later runs.
+      - name: Record the proof key
+        run: node .github/scripts/proven.mjs --key --jobs test,fuzz-short --no-base
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod          # single source of truth
           cache: true
@@ -57,10 +96,16 @@ jobs:
   # that expands to more than one package, which a multi-package module always
   # does (bit previewbyte: "cannot use -fuzz flag with multiple packages").
   fuzz-short:
+    needs: proven
+    # Runs unless the lookup positively found a proof; a failed lookup job is not a proof.
+    if: ${{ !cancelled() && needs.proven.outputs.found != 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      # Record what this run proves, for the `proven` job of later runs.
+      - name: Record the proof key
+        run: node .github/scripts/proven.mjs --key --jobs test,fuzz-short --no-base
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
