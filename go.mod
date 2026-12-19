@@ -3,9 +3,9 @@ module github.com/gmb-lib/go-eidas-audit
 go 1.27.5
 
 require (
-	azugo.io/azugo v0.52.1
-	azugo.io/core v0.52.1
-	github.com/gmb-lib/go-platform-kit v1.15.0
+	azugo.io/azugo v0.53.0
+	azugo.io/core v0.52.2
+	github.com/gmb-lib/go-platform-kit v1.16.0
 	github.com/go-quicktest/qt v1.102.0
 	github.com/spf13/viper v1.21.0
 	github.com/valyala/fasthttp v1.83.0
@@ -13,15 +13,15 @@ require (
 )
 
 require (
-	azugo.io/opentelemetry v0.52.0 // indirect
-	github.com/VictoriaMetrics/metrics v1.45.0 // indirect
+	azugo.io/opentelemetry v0.53.0 // indirect
+	github.com/VictoriaMetrics/metrics v1.45.1 // indirect
 	github.com/cenkalti/backoff/v7 v7.0.3 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/dgraph-io/ristretto/v2 v2.4.2 // indirect
 	github.com/dustin/go-humanize v1.1.0 // indirect
 	github.com/felixge/httpsnoop v1.1.0 // indirect
 	github.com/fsnotify/fsnotify v1.10.1 // indirect
-	github.com/gabriel-vasile/mimetype v1.4.16 // indirect
+	github.com/gabriel-vasile/mimetype v1.4.17 // indirect
 	github.com/go-logr/logr v1.4.4 // indirect
 	github.com/go-logr/stdr v1.2.2 // indirect
 	github.com/go-playground/locales v0.14.2 // indirect
@@ -31,7 +31,7 @@ require (
 	github.com/goccy/go-json v0.12.0 // indirect
 	github.com/google/go-cmp v0.7.0 // indirect
 	github.com/google/uuid v1.6.0 // indirect
-	github.com/grpc-ecosystem/grpc-gateway/v2 v2.34.0 // indirect
+	github.com/grpc-ecosystem/grpc-gateway/v2 v2.35.0 // indirect
 	github.com/inconshreveable/mousetrap v1.1.0 // indirect
 	github.com/klauspost/compress v1.21.0 // indirect
 	github.com/kr/pretty v0.3.1 // indirect
@@ -52,7 +52,7 @@ require (
 	github.com/spf13/cobra v1.10.2 // indirect
 	github.com/spf13/pflag v1.1.0 // indirect
 	github.com/subosito/gotenv v1.6.0 // indirect
-	github.com/valkey-io/valkey-go v1.0.80 // indirect
+	github.com/valkey-io/valkey-go v1.0.81 // indirect
 	github.com/valyala/bytebufferpool v1.0.0 // indirect
 	github.com/valyala/fastrand v1.1.0 // indirect
 	github.com/valyala/histogram v1.2.0 // indirect
