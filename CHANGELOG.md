@@ -4,6 +4,17 @@ Notable changes to this library, newest first. Versions are git tags; this file 
 for whoever bumps the dependency — what changed, and what it means for code that already
 uses it.
 
+## v1.5.0
+
+**Brings Azugo v0.53** (through go-platform-kit v1.16.0). No source change in this library.
+
+### Changed
+
+- **go-platform-kit v1.16.0, Azugo v0.53.0 and Azugo Core v0.52.2**, with the remaining dependency graph refreshed. A
+  service that takes this version inherits them. Read go-platform-kit v1.16.0's entry for what Azugo v0.53
+  changes for a service (a proxy listed by address stays trusted, `ctx.JSON` writes into a pooled buffer that must not
+  be kept past the response, `ctx.Accepts` honours `q` weights).
+
 ## v1.4.0
 
 **Requires Go 1.27.5** (was 1.27.4) **and brings Azugo v0.52** (through go-platform-kit v1.15.0). No source change in
