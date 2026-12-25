@@ -1,4 +1,4 @@
-module github.com/gmb-lib/go-eidas-audit
+module github.com/gmb-lib/go-eidas-audit/v2
 
 go 1.27.5
 

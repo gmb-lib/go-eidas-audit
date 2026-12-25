@@ -2,15 +2,18 @@ package eidas
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/rand/v2"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"azugo.io/azugo"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 
 	"github.com/gmb-lib/go-platform-kit/broker"
 	"github.com/gmb-lib/go-platform-kit/observability"
@@ -23,12 +26,42 @@ const DefaultTopic = "audit.signing"
 // Default resilience knobs for the background drainer, used when Options leaves
 // them unset.
 const (
+	// DefaultMaxRetries is not used.
+	//
+	// Deprecated: there is no maximum number of tries.
 	DefaultMaxRetries   = 5
-	DefaultRetryBackoff = 500 * time.Millisecond
+	DefaultRetryBackoff = time.Second
 )
 
 // maxBackoff caps the drainer's exponential backoff.
-const maxBackoff = 30 * time.Second
+const maxBackoff = 5 * time.Minute
+
+// flushGiveUp is how many failures in a row tell Flush the broker is away.
+const flushGiveUp = 3
+
+// abandonAfter is how long a publish in progress is still waited for once the
+// drainer or a shutdown has run out of time.
+const abandonAfter = 100 * time.Millisecond
+
+// fullReportInterval is the least time between two log lines about events
+// dropped because the outbox is full.
+const fullReportInterval = time.Minute
+
+// inlineHold is how long Emit stops trying the broker itself after such a try
+// failed. Each try holds the request for as long as the publish takes to fail,
+// and one request emits several events.
+const inlineHold = 30 * time.Second
+
+// errInlineHeld says that Emit did not try the broker, see inlineHold.
+var errInlineHeld = errors.New("eidas: broker not tried, the last direct publish failed moments ago")
+
+// While the broker is away the events waiting for it are reported at most once
+// per waitingReportInterval, at error level once the oldest of them is older
+// than waitingTooLong.
+const (
+	waitingReportInterval = 15 * time.Minute
+	waitingTooLong        = time.Hour
+)
 
 // MetricEmitTotal counts signing-evidence events by emission-lifecycle outcome.
 // Alert on the dropped outcome — it means legal evidence was lost.
@@ -39,12 +72,14 @@ const (
 	outcomePublished = "published" // delivered to the broker (sync, enqueue-fallback, or drained)
 	outcomeBuffered  = "buffered"  // written to the durable outbox for background delivery
 	outcomeDropped   = "dropped"   // not delivered and not buffered (dead-lettered when configured)
+	outcomeRefused   = "refused"   // can never be published; set aside, not retried
 )
 
-// DeadLetterFunc receives an event the Emitter is about to drop (outbox full and
-// the synchronous fallback failed, drain retries exhausted, or a flush failure)
-// so the service can persist it out-of-band instead of losing legal evidence. It
-// must not block for long and must not panic.
+// DeadLetterFunc receives an event the Emitter gives up on (the outbox is full
+// or cannot take it and the synchronous publish failed too, it can never be
+// published, or the emitter is closed with it still in a MemoryOutbox) so the
+// service can persist it out-of-band instead of losing legal evidence. It must
+// not block for long and must not panic.
 type DeadLetterFunc func(rec *broker.Envelope)
 
 // Emitter publishes eIDAS-audit signing-evidence events. Construct one per
@@ -61,8 +96,20 @@ type Emitter struct {
 	outbox       Outbox
 	log          *zap.Logger
 	deadLetter   DeadLetterFunc
-	maxRetries   int
 	retryBackoff time.Duration
+
+	// wait sleeps between two tries of the drainer; false when ctx ended.
+	wait func(ctx context.Context, d time.Duration) bool
+	// now is the clock the drainer's reports and inlineAfter go by.
+	now func() time.Time
+
+	// when Emit may try the broker itself again (unix nanoseconds; 0: at once)
+	inlineAfter atomic.Int64
+
+	// events dropped on a full outbox and not yet named in a log line
+	fullMu       sync.Mutex
+	fullDropped  int
+	fullReported time.Time
 
 	// Drain lifecycle (owned by Drain / Close).
 	lcMu      sync.Mutex
@@ -80,13 +127,15 @@ type Options struct {
 	Outbox Outbox
 	// Logger is used for drop/lifecycle warnings. Defaults to a no-op logger.
 	Logger *zap.Logger
-	// DeadLetter, when set, receives every event the Emitter would otherwise drop
+	// DeadLetter, when set, receives every event the Emitter gives up on
 	// so it can be persisted out-of-band. Strongly recommended for evidence.
 	DeadLetter DeadLetterFunc
-	// MaxRetries bounds the drainer's per-event retry attempts. 0 selects
-	// DefaultMaxRetries (evidence should retry); there is no "zero retries" mode.
+	// MaxRetries is not used: a buffered event is retried until the broker takes
+	// it, or set aside when it can never be published.
+	//
+	// Deprecated: accepted and changes nothing.
 	MaxRetries int
-	// RetryBackoff is the initial drain backoff; it doubles up to an internal cap
+	// RetryBackoff is the initial drain backoff; it doubles up to five minutes,
 	// with jitter. 0 selects DefaultRetryBackoff.
 	RetryBackoff time.Duration
 }
@@ -111,11 +160,6 @@ func New(pub *broker.Publisher, topic string, opts Options) *Emitter {
 		log = zap.NewNop()
 	}
 
-	maxRetries := opts.MaxRetries
-	if maxRetries <= 0 {
-		maxRetries = DefaultMaxRetries
-	}
-
 	retryBackoff := opts.RetryBackoff
 	if retryBackoff <= 0 {
 		retryBackoff = DefaultRetryBackoff
@@ -131,8 +175,9 @@ func New(pub *broker.Publisher, topic string, opts Options) *Emitter {
 		outbox:       opts.Outbox,
 		log:          log,
 		deadLetter:   opts.DeadLetter,
-		maxRetries:   maxRetries,
 		retryBackoff: retryBackoff,
+		wait:         sleep,
+		now:          time.Now,
 	}
 }
 
@@ -173,14 +218,26 @@ func (e *Emitter) Emit(ctx *azugo.Context, ev *broker.Envelope) error {
 		return e.publish(ctx, ev)
 	}
 
+	// From here the event outlives the request, in the outbox or a dead-letter
+	// sink, so it must not share the request's buffer (see detach).
+	ev = detach(ev)
+
 	// Durable-first: spool locally and return immediately; the drainer publishes.
 	if err := e.outbox.Enqueue(ev); err != nil {
 		// The spool is full or the disk is failing. Do NOT silently drop legal
 		// evidence: attempt a synchronous publish (the event is already stamped
 		// and validated). Only if that also fails do we dead-letter.
-		if pErr := e.publish(ctx, ev); pErr != nil {
+		if pErr := e.publishInline(ctx, ev); pErr != nil {
 			cause := errors.Join(err, pErr)
-			e.drop(ev, "enqueue failed and synchronous publish failed", cause)
+
+			switch reason, never := unpublishable(ev, pErr); {
+			case never:
+				e.refuse(ev, reason, cause)
+			case errors.Is(err, ErrOutboxFull):
+				e.dropFull(ev)
+			default:
+				e.drop(ev, "enqueue failed and synchronous publish failed", cause)
+			}
 
 			return fmt.Errorf("eidas: evidence not buffered and not published: %w", cause)
 		}
@@ -189,8 +246,32 @@ func (e *Emitter) Emit(ctx *azugo.Context, ev *broker.Envelope) error {
 	}
 
 	incEmit(outcomeBuffered)
+	e.reportFull(false)
 
 	return nil
+}
+
+// publishInline is publish on the request path, for an event the outbox did not
+// take. After a failure it answers errInlineHeld for inlineHold without trying,
+// so that a request does not wait out a dead broker once for each of its events.
+func (e *Emitter) publishInline(ctx context.Context, ev *broker.Envelope) error {
+	if e.now().UnixNano() < e.inlineAfter.Load() {
+		return errInlineHeld
+	}
+
+	err := e.publish(ctx, ev)
+	if err == nil {
+		e.inlineAfter.Store(0)
+
+		return nil
+	}
+
+	// An event that can never be published says nothing about the broker.
+	if _, never := unpublishable(ev, err); !never {
+		e.inlineAfter.Store(e.now().Add(inlineHold).UnixNano())
+	}
+
+	return err
 }
 
 // publish delivers an already-stamped event over the broker and records the
@@ -373,16 +454,19 @@ func (e *Emitter) provider(ctx *azugo.Context, eventType string, p Provider) err
 
 // Signature is a signature-applied event.
 type Signature struct {
-	Actor         broker.Actor
-	EnvelopeID    string
-	Slot          string
-	Format        SignatureFormat
-	Level         SignatureLevel
-	SimpleSignRef string
-	// BaselineConfirmed records that the backend confirmed the expected AdES
-	// baseline level (B-LT — qualified signature timestamp + embedded
-	// revocation data; see AttrBaselineConfirmed).
-	BaselineConfirmed     bool
+	Actor      broker.Actor
+	EnvelopeID string
+	Slot       string
+	Format     SignatureFormat
+	// RequestedLevel is the level the producer asked for. Nothing has checked the
+	// signature when this event is written; what a validator found is recorded by
+	// Validation.SignatureLevel.
+	RequestedLevel SignatureLevel
+	SimpleSignRef  string
+	// BaselineExpected records that the producer expects the AdES baseline level
+	// B-LT (qualified signature timestamp + embedded revocation data; see
+	// AttrBaselineExpected). It is not a confirmation.
+	BaselineExpected      bool
 	QualifiedTimestampRef string
 }
 
@@ -395,9 +479,9 @@ func (e *Emitter) SignatureApplied(ctx *azugo.Context, s Signature) error {
 	ev.Attributes = compact(map[string]any{
 		AttrSlot:                  s.Slot,
 		AttrSignatureFormat:       string(s.Format),
-		AttrSignatureLevel:        string(s.Level),
+		AttrRequestedLevel:        string(s.RequestedLevel),
 		AttrSimpleSignRef:         s.SimpleSignRef,
-		AttrBaselineConfirmed:     s.BaselineConfirmed,
+		AttrBaselineExpected:      s.BaselineExpected,
 		AttrQualifiedTimestampRef: s.QualifiedTimestampRef,
 	})
 
@@ -414,6 +498,11 @@ type Validation struct {
 	Format      string // e.g. "PAdES_BASELINE_LTA"
 	Passed      bool
 	ReportS3Ref string
+	// SignatureLevel is the level the validator found, as the validator's own code
+	// (e.g. "QESIG", "ADESIG_QC", "INDETERMINATE_QESIG"), unchanged. It is left out
+	// of the event when empty. It is not one of the SignatureLevel constants, which
+	// name what was asked for.
+	SignatureLevel string
 }
 
 // ValidationPerformed records a validation pass; Outcome is success when Passed,
@@ -431,6 +520,7 @@ func (e *Emitter) ValidationPerformed(ctx *azugo.Context, v Validation) error {
 		AttrValidationPolicy:    string(v.Policy),
 		AttrReportLevel:         v.ReportLevel,
 		AttrFormat:              v.Format,
+		AttrSignatureLevel:      v.SignatureLevel,
 		AttrValidationReportRef: v.ReportS3Ref,
 	})
 
@@ -658,10 +748,24 @@ func compact(attrs map[string]any) map[string]any {
 // Drain publishes buffered events until ctx is cancelled. Run it once in a
 // background goroutine with an application-lifetime context (go e.Drain(appCtx)),
 // never a per-request context; prefer stopping it via Close, which also flushes.
-// Each event is retried with jittered exponential backoff up to MaxRetries; an
-// event that still cannot be published is dead-lettered (when a DeadLetter sink
-// is configured) and dropped with a warning. A second concurrent Drain call is
-// ignored. It is a no-op when the Emitter has no outbox (synchronous mode).
+// A second concurrent Drain call is ignored. It is a no-op when the Emitter has
+// no outbox (synchronous mode).
+//
+// An event is never given up for the number of tries. One that could not be
+// published goes to the back of the outbox, and the drainer waits before its
+// next try: from RetryBackoff, doubling up to five minutes, jittered, and back
+// to RetryBackoff once the broker takes one. While the broker is away that is
+// one try per wait, whatever the outbox holds; an event that fails on its own
+// does not keep the others from their turn. The events waiting are logged with
+// their number and the age of the oldest, at most once every 15 minutes, at
+// error level once that age is over an hour.
+//
+// An event that can never be published (it is not a valid envelope, it does not
+// encode, or it is over the broker's message limit) is not retried: it is
+// logged once at error level, kept in the "refused" folder of a FileOutbox, and
+// handed to the DeadLetter sink when one is configured.
+//
+// A buffered event the outbox cannot hand out is waited for in the same way.
 func (e *Emitter) Drain(ctx context.Context) {
 	if e == nil || e.outbox == nil {
 		return
@@ -694,46 +798,263 @@ func (e *Emitter) Drain(ctx context.Context) {
 		close(done)
 	}()
 
-	for {
-		rec, err := e.outbox.Dequeue(dctx)
-		if err != nil {
-			return
+	e.drain(dctx)
+}
+
+func (e *Emitter) drain(ctx context.Context) {
+	// held are the events the outbox would not take back. They go in again as
+	// soon as it takes them.
+	var held []*broker.Envelope
+
+	defer func() {
+		for _, rec := range held {
+			if err := e.putBack(rec); err != nil {
+				e.drop(rec, "drain stopped and outbox cannot take it back", err)
+			}
+		}
+	}()
+
+	backoff := e.retryBackoff
+
+	// When the oldest event that failed since the broker last took one
+	// happened, and when the waiting was last reported.
+	var oldest, reported time.Time
+
+	handingOutFails := false
+
+	// An outbox may hand out a record although ctx has ended, so ask first.
+	for ctx.Err() == nil {
+		var rec *broker.Envelope
+
+		if len(held) > 0 && e.outbox.Len() == 0 {
+			rec, held = held[0], held[1:]
+		} else {
+			var err error
+
+			rec, err = e.outbox.Dequeue(ctx)
+
+			switch {
+			case err == nil:
+				handingOutFails = false
+
+				for len(held) > 0 && e.putBack(held[0]) == nil {
+					held = held[1:]
+				}
+			case ctx.Err() != nil:
+				return
+			case !e.notHandedOut(err, &handingOutFails):
+				continue
+			case len(held) > 0:
+				rec, held = held[0], held[1:]
+			default:
+				if !e.wait(ctx, backoff) {
+					return
+				}
+
+				backoff = min(backoff*2, maxBackoff)
+
+				continue
+			}
 		}
 
-		e.deliver(dctx, rec)
+		err := e.publishWithin(ctx, rec)
+		reason, never := unpublishable(rec, err)
+
+		switch {
+		case err == nil:
+			e.reportFull(false)
+		case never:
+			e.refuse(rec, reason, err)
+		default:
+			if backErr := e.putBack(rec); backErr != nil {
+				if len(held) == 0 && !errors.Is(backErr, ErrOutboxFull) {
+					e.log.Warn("eidas-audit: the outbox cannot take an event back; it is held in memory", zap.Error(backErr))
+				}
+
+				held = append(held, rec)
+			}
+
+			if ctx.Err() != nil {
+				return
+			}
+
+			if !rec.OccurredAt.IsZero() && (oldest.IsZero() || rec.OccurredAt.Before(oldest)) {
+				oldest = rec.OccurredAt
+			}
+
+			if now := e.now(); now.Sub(reported) >= waitingReportInterval {
+				reported = now
+				e.reportWaiting(rec, err, e.outbox.Len()+len(held), oldest, now)
+			}
+
+			if !e.wait(ctx, backoff) {
+				return
+			}
+
+			backoff = min(backoff*2, maxBackoff)
+
+			continue
+		}
+
+		backoff, oldest = e.retryBackoff, time.Time{}
 	}
 }
 
-// deliver retries a single buffered event with capped, jittered exponential
-// backoff. If ctx is cancelled mid-retry the event is re-buffered so a
-// subsequent Flush/Close can still publish it.
-func (e *Emitter) deliver(ctx context.Context, rec *broker.Envelope) {
-	backoff := e.retryBackoff
+// publishWithin publishes rec and stops waiting when ctx ends: a transport may
+// bound a publish by its own clock only, and a stop must not outlast its time.
+// An abandoned publish may still arrive; the sink takes an event_id once.
+func (e *Emitter) publishWithin(ctx context.Context, rec *broker.Envelope) error {
+	done := make(chan error, 1)
 
-	for attempt := 0; ; attempt++ {
-		if err := e.publish(ctx, rec); err == nil {
-			return
+	go func() { done <- e.publish(ctx, rec) }()
+
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+	}
+
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(abandonAfter):
+		return fmt.Errorf("eidas-audit: publish abandoned: %w", ctx.Err())
+	}
+}
+
+// What a NATS client and a JetStream server say of a message that is too big.
+// The library does not import them, so it goes by their words.
+var tooBig = []string{"maximum payload exceeded", "message size exceeds maximum allowed"}
+
+// unpublishable says why a publish that failed with err can never succeed, so
+// that no later try can deliver the event.
+func unpublishable(rec *broker.Envelope, err error) (string, bool) {
+	if err == nil {
+		return "", false
+	}
+
+	if rec.Validate() != nil {
+		return "not a valid envelope", true
+	}
+
+	if _, encErr := json.Marshal(rec); encErr != nil {
+		return "it does not encode", true
+	}
+
+	for _, words := range tooBig {
+		if strings.Contains(err.Error(), words) {
+			return "over the broker's message limit", true
+		}
+	}
+
+	return "", false
+}
+
+// restorer is an outbox that takes back a record it handed out even when newer
+// ones have filled it since.
+type restorer interface {
+	restore(rec *broker.Envelope) error
+}
+
+// setAsider is an outbox with a durable place for events that can never be
+// published, apart from the queue.
+type setAsider interface {
+	setAside(rec *broker.Envelope) error
+}
+
+// putBack returns an event that is still to be published to the outbox.
+func (e *Emitter) putBack(rec *broker.Envelope) error {
+	if r, ok := e.outbox.(restorer); ok {
+		return r.restore(rec)
+	}
+
+	return e.outbox.Enqueue(rec)
+}
+
+// refuse sets aside an event that can never be published, and says so once.
+func (e *Emitter) refuse(rec *broker.Envelope, reason string, err error) {
+	incEmit(outcomeRefused)
+
+	var (
+		kept    bool
+		keepErr error
+	)
+
+	if s, ok := e.outbox.(setAsider); ok {
+		keepErr = s.setAside(rec)
+		kept = keepErr == nil
+	}
+
+	e.log.Error("eidas-audit: signing-evidence event can never be published; it will not be retried",
+		zap.String("event_id", rec.EventID),
+		zap.String("reason", reason),
+		zap.Bool("set_aside_on_disk", kept),
+		zap.Error(errors.Join(err, keepErr)),
+	)
+
+	if e.deadLetter != nil {
+		e.deadLetter(rec)
+	}
+}
+
+// reportWaiting says how many events wait for the broker; at error level once
+// the oldest of them is over an hour old.
+func (e *Emitter) reportWaiting(rec *broker.Envelope, err error, count int, oldest, now time.Time) {
+	var age time.Duration
+	if !oldest.IsZero() {
+		age = now.Sub(oldest).Truncate(time.Second)
+	}
+
+	level := zapcore.WarnLevel
+	if age > waitingTooLong {
+		level = zapcore.ErrorLevel
+	}
+
+	e.log.Log(level, "eidas-audit: signing-evidence events are waiting; they are kept and tried again",
+		zap.Int("count", count),
+		zap.Duration("oldest_age", age),
+		zap.String("event_id", rec.EventID),
+		zap.Error(err),
+	)
+}
+
+// notHandedOut logs why the outbox handed out no event, and reports whether the
+// drainer should wait before it asks again. failing is set while an outbox that
+// is not a FileOutbox keeps failing, so that it is logged once.
+func (e *Emitter) notHandedOut(err error, failing *bool) bool {
+	var spool *spoolError
+
+	switch {
+	case !errors.As(err, &spool):
+		if !*failing {
+			e.log.Error("eidas-audit: the outbox cannot hand out an event; it is asked again", zap.Error(err))
 		}
 
-		if attempt >= e.maxRetries {
-			e.drop(rec, "drain retries exhausted", nil)
+		*failing = true
+	case spool.setAside:
+		incEmit(outcomeRefused)
+		e.log.Error("eidas-audit: a buffered event cannot be decoded; it was moved to the refused folder",
+			zap.String("file", spool.file), zap.Error(spool.err))
 
-			return
-		}
+		return false
+	case spool.first:
+		e.log.Error("eidas-audit: a buffered event cannot be read; it stays on disk and is tried again",
+			zap.String("file", spool.file), zap.Error(spool.err))
+	}
 
-		select {
-		case <-ctx.Done():
-			if err := e.outbox.Enqueue(rec); err != nil {
-				e.drop(rec, "drain cancelled and outbox full", err)
-			}
+	return true
+}
 
-			return
-		case <-time.After(jitter(backoff)):
-		}
+// sleep waits for d, jittered; false when ctx ended first.
+func sleep(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(jitter(d))
+	defer t.Stop()
 
-		if backoff < maxBackoff {
-			backoff *= 2
-		}
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
 	}
 }
 
@@ -749,15 +1070,21 @@ func jitter(d time.Duration) time.Duration {
 	return half + rand.N(half+1)
 }
 
-// Flush synchronously publishes every currently-buffered event, best-effort, for
-// graceful shutdown. Prefer Close, which stops the drainer first so the two do
-// not both consume the Outbox. It is a no-op when the Emitter has no outbox.
+// Flush synchronously tries every currently-buffered event once, for graceful
+// shutdown. An event that is not taken stays in the outbox, and after three such
+// failures in a row Flush stops: the broker is away. The error then wraps the
+// last failure. Prefer Close, which stops the drainer first so the two do not
+// both consume the Outbox. It is a no-op when the Emitter has no outbox.
 func (e *Emitter) Flush(ctx context.Context) error {
 	if e == nil || e.outbox == nil {
 		return nil
 	}
 
-	for e.outbox.Len() > 0 {
+	var last error
+
+	handingOutFails := false
+
+	for n, failed := e.outbox.Len(), 0; n > 0 && failed < flushGiveUp && e.outbox.Len() > 0; n-- {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -766,12 +1093,40 @@ func (e *Emitter) Flush(ctx context.Context) error {
 
 		rec, err := e.outbox.Dequeue(ctx)
 		if err != nil {
-			return err
+			if ctx.Err() != nil {
+				return err
+			}
+
+			if e.notHandedOut(err, &handingOutFails) {
+				last = err
+				failed++
+			}
+
+			continue
 		}
 
-		if err := e.publish(ctx, rec); err != nil {
-			e.drop(rec, "flush failed", err)
+		err = e.publishWithin(ctx, rec)
+		reason, never := unpublishable(rec, err)
+
+		switch {
+		case err == nil:
+			failed = 0
+		case never:
+			e.refuse(rec, reason, err)
+
+			failed = 0
+		default:
+			last = err
+			failed++
+
+			if backErr := e.putBack(rec); backErr != nil {
+				e.drop(rec, "flush failed and outbox cannot take it back", backErr)
+			}
 		}
+	}
+
+	if last != nil {
+		return fmt.Errorf("eidas-audit: flush: events not published: %w", last)
 	}
 
 	return nil
@@ -780,6 +1135,11 @@ func (e *Emitter) Flush(ctx context.Context) error {
 // Close stops the background drainer (if running), waits for it to exit, then
 // flushes the outbox — the single shutdown call. It is bounded by ctx and is a
 // no-op when the Emitter has no outbox.
+//
+// What the broker did not take stays in the outbox, which keeps it for the next
+// run when it is durable. A MemoryOutbox ends with the process, so what it
+// still holds is handed to the DeadLetter sink, counted as dropped and logged
+// with its number.
 func (e *Emitter) Close(ctx context.Context) error {
 	if e == nil || e.outbox == nil {
 		return nil
@@ -795,18 +1155,59 @@ func (e *Emitter) Close(ctx context.Context) error {
 		select {
 		case <-done:
 		case <-ctx.Done():
+			e.abandon()
+
 			return ctx.Err()
 		}
 	}
 
-	return e.Flush(ctx)
+	err := e.Flush(ctx)
+	e.abandon()
+
+	return err
+}
+
+// abandon accounts for the events still buffered as the emitter closes.
+func (e *Emitter) abandon() {
+	e.reportFull(true)
+
+	mem, ok := e.outbox.(*MemoryOutbox)
+	if !ok {
+		if n := e.outbox.Len(); n > 0 {
+			e.log.Warn("eidas-audit: closed with events still in the outbox", zap.Int("count", n))
+		}
+
+		return
+	}
+
+	lost := 0
+
+	for {
+		select {
+		case rec := <-mem.ch:
+			lost++
+
+			incEmit(outcomeDropped)
+
+			if e.deadLetter != nil {
+				e.deadLetter(rec)
+			}
+		default:
+			if lost > 0 {
+				e.log.Error("eidas-audit: closed with events in the in-memory outbox; only a dead-letter sink can have kept them",
+					zap.Int("count", lost), zap.Bool("dead_letter", e.deadLetter != nil))
+			}
+
+			return
+		}
+	}
 }
 
 // drop counts, logs and (when configured) dead-letters an event that could not
 // be published or buffered.
 func (e *Emitter) drop(rec *broker.Envelope, reason string, err error) {
 	incEmit(outcomeDropped)
-	e.log.Warn("eidas-audit: dropping signing-evidence event",
+	e.log.Error("eidas-audit: dropping signing-evidence event",
 		zap.String("reason", reason),
 		zap.String("event_id", rec.EventID),
 		zap.String("event_type", rec.EventType),
@@ -816,6 +1217,112 @@ func (e *Emitter) drop(rec *broker.Envelope, reason string, err error) {
 	if e.deadLetter != nil {
 		e.deadLetter(rec)
 	}
+}
+
+// dropFull is drop for a full outbox. An outage fills it and then costs every
+// further event, so these are logged by their number, not one by one.
+func (e *Emitter) dropFull(rec *broker.Envelope) {
+	incEmit(outcomeDropped)
+
+	e.fullMu.Lock()
+	e.fullDropped++
+	e.fullMu.Unlock()
+
+	e.reportFull(false)
+
+	if e.deadLetter != nil {
+		e.deadLetter(rec)
+	}
+}
+
+// reportFull logs how many events a full outbox has cost since the last such
+// line, at most once per fullReportInterval unless now is set.
+func (e *Emitter) reportFull(now bool) {
+	e.fullMu.Lock()
+	defer e.fullMu.Unlock()
+
+	if e.fullDropped == 0 || (!now && time.Since(e.fullReported) < fullReportInterval) {
+		return
+	}
+
+	e.log.Error("eidas-audit: outbox full; signing-evidence events dropped", zap.Int("count", e.fullDropped))
+	e.fullDropped, e.fullReported = 0, time.Now()
+}
+
+// detach returns a copy of rec that shares no string with it. A handler builds
+// an event from values read off the request (a route's id, the correlation id
+// from a header), and those point into a buffer the server reuses for the next
+// request on the connection; a record kept past its request would come to name
+// whatever that next request carried. Attribute values other than strings and
+// string slices are kept as given.
+func detach(rec *broker.Envelope) *broker.Envelope {
+	out := *rec
+
+	out.EventID = strings.Clone(rec.EventID)
+	out.CorrelationID = strings.Clone(rec.CorrelationID)
+	out.TraceID = strings.Clone(rec.TraceID)
+	out.EventType = strings.Clone(rec.EventType)
+	out.Operation = broker.Operation(strings.Clone(string(rec.Operation)))
+	out.LawfulBasis = strings.Clone(rec.LawfulBasis)
+	out.Purpose = strings.Clone(rec.Purpose)
+	out.Outcome = broker.Outcome(strings.Clone(string(rec.Outcome)))
+	out.IP = strings.Clone(rec.IP)
+	out.Device = strings.Clone(rec.Device)
+	out.PrevHash = strings.Clone(rec.PrevHash)
+	out.Hash = strings.Clone(rec.Hash)
+
+	if rec.Categories != nil {
+		out.Categories = make([]broker.Category, len(rec.Categories))
+		for i, cat := range rec.Categories {
+			out.Categories[i] = broker.Category(strings.Clone(string(cat)))
+		}
+	}
+
+	if rec.Actor != nil {
+		out.Actor = &broker.Actor{
+			ID:        strings.Clone(rec.Actor.ID),
+			Type:      strings.Clone(rec.Actor.Type),
+			Assurance: strings.Clone(rec.Actor.Assurance),
+		}
+	}
+
+	out.DataSubjects = cloneStrings(rec.DataSubjects)
+
+	if rec.Resource != nil {
+		out.Resource = &broker.Resource{
+			Type: strings.Clone(rec.Resource.Type),
+			ID:   strings.Clone(rec.Resource.ID),
+		}
+	}
+
+	if rec.Attributes != nil {
+		out.Attributes = make(map[string]any, len(rec.Attributes))
+		for k, v := range rec.Attributes {
+			switch val := v.(type) {
+			case string:
+				v = strings.Clone(val)
+			case []string:
+				v = cloneStrings(val)
+			}
+
+			out.Attributes[strings.Clone(k)] = v
+		}
+	}
+
+	return &out
+}
+
+func cloneStrings(ss []string) []string {
+	if ss == nil {
+		return nil
+	}
+
+	out := make([]string, len(ss))
+	for i, s := range ss {
+		out[i] = strings.Clone(s)
+	}
+
+	return out
 }
 
 func incEmit(outcome string) {

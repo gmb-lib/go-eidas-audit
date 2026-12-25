@@ -86,7 +86,7 @@ jobs:
       - name: Warm the Go module proxy
         run: |
           TAG_NAME="${{ github.event.release.tag_name }}"
-          MODULE_PATH="github.com/${{ github.repository }}"
+          MODULE_PATH="$(go list -m)" # from go.mod: it carries the major-version suffix
           echo "Requesting proxy index for $MODULE_PATH@$TAG_NAME"
           curl -fsSL "https://proxy.golang.org/$MODULE_PATH/@v/$TAG_NAME.info" \
             || echo "Proxy not yet aware of the tag; it will index on first external request."
@@ -94,7 +94,7 @@ jobs:
       - name: Verify the module is importable
         run: |
           TAG_NAME="${{ github.event.release.tag_name }}"
-          MODULE_PATH="github.com/${{ github.repository }}"
+          MODULE_PATH="$(go list -m)"
           WORKDIR="$(mktemp -d)"; cd "$WORKDIR"
           go mod init verify-import >/dev/null
           for i in 1 2 3 4 5; do
@@ -110,7 +110,7 @@ jobs:
         if: success()
         run: |
           TAG_NAME="${{ github.event.release.tag_name }}"
-          MODULE_PATH="github.com/${{ github.repository }}"
+          MODULE_PATH="$(go list -m)"
           {
             echo "## Package publication"
             echo ""

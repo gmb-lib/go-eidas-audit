@@ -61,13 +61,18 @@ const (
 	AttrProvider         = "provider"
 	AttrStateRef         = "state_ref"
 	AttrSignatureFormat  = "signature_format"
-	AttrSignatureLevel   = "signature_level"
-	AttrSimpleSignRef    = "simplesign_ref"
-	// AttrBaselineConfirmed records that the backend confirmed the expected
-	// AdES baseline level — B-LT (qualified signature timestamp + embedded
-	// OCSP/CRL; archive timestamps are applied only later, by the preservation
-	// service, via /addArchive).
-	AttrBaselineConfirmed     = "baseline_confirmed"
+	// AttrRequestedLevel is the level asked for, on signing.applied. It states
+	// nothing about what the signature turned out to be.
+	AttrRequestedLevel = "requested_level"
+	// AttrSignatureLevel is the level a validator found, in the validator's own
+	// code, on signing.validation.
+	AttrSignatureLevel = "signature_level"
+	AttrSimpleSignRef  = "simplesign_ref"
+	// AttrBaselineExpected records that the AdES baseline level B-LT (qualified
+	// signature timestamp + embedded OCSP/CRL; archive timestamps are applied only
+	// later, by the preservation service, via /addArchive) is expected of the
+	// signature, on signing.applied. It is not a confirmation.
+	AttrBaselineExpected      = "baseline_expected"
 	AttrQualifiedTimestampRef = "qualified_timestamp_ref"
 	AttrValidationPolicy      = "validation_policy"
 	AttrReportLevel           = "report_level"
@@ -87,7 +92,7 @@ const (
 type SignatureFormat string
 
 // Signature formats supported by the platform. The signing backend produces
-// B-LT baseline signatures (see AttrBaselineConfirmed). FormatASiCE denotes a
+// B-LT baseline signatures (see AttrBaselineExpected). FormatASiCE denotes a
 // XAdES signature delivered in an ASiC-E container — recorded as the
 // container-level format for consistency with the delivered artefact.
 const (
@@ -96,14 +101,16 @@ const (
 	FormatASiCE SignatureFormat = "ASiC-E"
 )
 
-// SignatureLevel is the legal level of the applied signature/seal.
+// SignatureLevel is the level of signature or seal that was asked for. It is not
+// a finding about the signature that was made: that is the validator's, recorded
+// on signing.validation in the validator's own code.
 type SignatureLevel string
 
-// Signature levels.
+// Signature levels a producer can ask for.
 const (
-	LevelQES  SignatureLevel = "QES"  // qualified electronic signature
-	LevelAdES SignatureLevel = "AdES" // advanced electronic signature
-	LevelSeal SignatureLevel = "SEAL" // qualified electronic seal
+	LevelQES  SignatureLevel = "QES"  // a qualified electronic signature was asked for
+	LevelAdES SignatureLevel = "AdES" // an advanced electronic signature was asked for
+	LevelSeal SignatureLevel = "SEAL" // a qualified electronic seal was asked for
 )
 
 // ValidationPolicy selects the validation profile used for a report.

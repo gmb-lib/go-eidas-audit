@@ -25,7 +25,7 @@ the signing topic. Async is fine here — **integrity, not latency**, is the pri
 ## Install
 
 ```sh
-go get github.com/gmb-lib/go-eidas-audit
+go get github.com/gmb-lib/go-eidas-audit/v2
 ```
 
 See [`CHANGELOG.md`](./CHANGELOG.md) for what each release changed, and what it means for code that
@@ -40,7 +40,7 @@ carries the injected transport — TLS + per-topic ACLs — and stamps every eve
 
 ```go
 import (
-    "github.com/gmb-lib/go-eidas-audit/eidas"
+    "github.com/gmb-lib/go-eidas-audit/v2/eidas"
     "github.com/gmb-lib/go-platform-kit/broker"
 )
 
@@ -70,15 +70,87 @@ audit.SignatureApplied(ctx, eidas.Signature{
     EnvelopeID:            env.ID,
     Slot:                  slot.ID,
     Format:                eidas.FormatPAdES,
-    Level:                 eidas.LevelQES,
+    RequestedLevel:        eidas.LevelQES, // what was asked for, not what was found
     SimpleSignRef:         resp.Reference, // a reference, not crypto material
-    BaselineConfirmed:     true,
+    BaselineExpected:      true,
     QualifiedTimestampRef: resp.TSARef,
+})
+
+// …and when a validator has read the signed file:
+audit.ValidationPerformed(ctx, eidas.Validation{
+    EnvelopeID:     env.ID,
+    Format:         report.Format,
+    Passed:         report.Passed,
+    SignatureLevel: report.Level, // the validator's own code, unchanged
 })
 ```
 
+`signing.applied` states what was asked for (`requested_level`, `baseline_expected`): nothing has
+checked the signature yet. The level a validator found is `signature_level` on
+`signing.validation`, left out when the producer has none.
+
 For events not covered by a helper, use the `Emit` escape hatch — it defaults the category
 to `signing` and runs the same fat/PII + token sanitization before publishing.
+
+## Durable emission
+
+Give the emitter an `Outbox` and `Emit` spools the event and returns; `Drain` publishes it in
+the background and `Close` flushes on shutdown:
+
+```go
+outbox, err := eidas.NewFileOutbox("/var/spool/eidas-audit", eidas.DefaultOutboxCapacity)
+// …
+audit := eidas.New(pub, eidas.DefaultTopic, eidas.Options{Outbox: outbox, Logger: logger})
+go audit.Drain(appCtx)
+defer audit.Close(shutdownCtx)
+```
+
+**A buffered event is never given up for the number of tries.** The drainer waits between tries:
+from `Options.RetryBackoff` (1s), doubling up to 5 minutes, jittered over [d/2, d], and back to
+the start once the broker takes one. An event that is not taken goes to the back of the queue,
+so while the broker is away there is **one try per wait** however many events are buffered, and
+an event that fails on its own does not keep the others from their turn. While events wait, a
+line says how many and how old the oldest is, at most once every 15 minutes: a warning, and an
+error once the oldest is over an hour old.
+
+**An event that can never be published** (it is not a valid envelope, it does not encode, or it
+is over the broker's message limit) is not retried: it is logged once at error level, counted
+as `refused` in `eidas_audit_emit_total`, handed to `DeadLetter`, and with a `FileOutbox` kept
+in the `refused/` folder of the spool directory. The two message limits are recognised by the
+words of the NATS client and JetStream server.
+
+**The buffer is bounded** by the capacity you give the outbox (1024 by default). When it is full,
+`Emit` tries to publish the new event itself; if that fails too, it returns an error, the event
+goes to `DeadLetter`, and error lines say how many were dropped (at most one a minute, and one
+at `Close` for the rest). Such a call takes as long as the failing publish does; after one failure
+`Emit` does not try the broker again for 30 seconds and returns the error at once.
+**Set the capacity for the outage you want to ride out:** at least the most events your service
+emits in a second, times the seconds the broker may be away. A `FileOutbox` keeps one file for
+each event: allow one filesystem block (typically 4 KiB) and one inode for each.
+
+### Files the outbox cannot hand out
+
+A spool file is removed only after it was read and decoded. One that **cannot be read** (no file
+descriptor left, a permission, a failing disk) stays where it is; it is logged when the trouble
+starts, and the drainer waits and tries again. One that **cannot be decoded** is moved to
+`refused/` and logged once.
+
+### Publishing a refused event again
+
+Remove the cause first (raise the broker's message limit, or repair the file). Then move the file
+from `refused/` back into the spool directory, keeping its name, and restart the service: the
+directory is listed only at start. The sink takes a repeated `event_id` once.
+
+`refused/` is on the same volume as the queue and nothing limits it. If it fills the volume, new
+events cannot be buffered. Watch its size and clear what you have dealt with.
+
+### Stopping the service
+
+`Close` stops the drainer, waiting a moment (100 ms) for a publish in progress, and tries what is
+buffered once more within its context, giving up after three failures in a row. With a
+`FileOutbox` what the broker did not take stays on disk for the next run. A `MemoryOutbox` ends
+with the process: what it holds goes to `DeadLetter`, is counted as `dropped` and logged with its
+number. A process that is **killed** during a publish loses the event being published.
 
 ## Events
 
