@@ -17,15 +17,18 @@
 // Options / New) and emission becomes non-blocking AND durable: Emit freezes the
 // event (stamp + validate) and writes it to the local spool, so the request path
 // never blocks on the broker and the event survives a crash/redeploy; a
-// background Drain publishes it (jittered retry) and Close flushes on shutdown.
+// background Drain publishes it and Close flushes on shutdown. There is no limit
+// on the number of tries: the wait between them doubles up to five minutes. An
+// event that can never be published is set aside and logged (see
+// Emitter.Drain).
 // If a spool write fails (full / disk error) Emit falls back to a synchronous
 // publish rather than silently dropping evidence. Without an Outbox (NewEmitter)
 // emission is synchronous and NOT durable — dev/test only.
 //
 // At-least-once: the sink and JetStream dedupe on event_id, so a re-published
-// event is harmless. The one loss window is a crash between Dequeue (which
-// removes the spool file) and a successful publish — narrowed by re-enqueue on
-// cancellation; closing it fully would need a delete-after-ack Outbox contract.
+// event is harmless. The one loss window is a crash during a publish: Dequeue
+// removes the spool file and a failed publish writes it again; closing the
+// window would need a delete-after-ack Outbox contract.
 //
 // # Lean / reference-only
 //

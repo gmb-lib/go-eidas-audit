@@ -10,7 +10,7 @@ import (
 	"github.com/go-quicktest/qt"
 	"github.com/valyala/fasthttp"
 
-	"github.com/gmb-lib/go-eidas-audit/eidas"
+	"github.com/gmb-lib/go-eidas-audit/v2/eidas"
 	"github.com/gmb-lib/go-platform-kit/broker"
 )
 
@@ -116,9 +116,9 @@ func TestSignatureApplied_KeepsBoolAndRefs(t *testing.T) {
 			EnvelopeID:            "env-1",
 			Slot:                  "slot-1",
 			Format:                eidas.FormatPAdES,
-			Level:                 eidas.LevelQES,
+			RequestedLevel:        eidas.LevelQES,
 			SimpleSignRef:         "ss-ref-9",
-			BaselineConfirmed:     true,
+			BaselineExpected:      true,
 			QualifiedTimestampRef: "tsa-ref-3",
 		})
 	})
@@ -130,10 +130,46 @@ func TestSignatureApplied_KeepsBoolAndRefs(t *testing.T) {
 	qt.Check(t, qt.Equals(ev.Operation, broker.OpSign))
 	qt.Check(t, qt.Equals(str(ev.Attributes[eidas.AttrSignatureFormat]), string(eidas.FormatPAdES)))
 
-	confirmed, ok := ev.Attributes[eidas.AttrBaselineConfirmed].(bool)
+	// The names as they are written into the chain: what was asked for and what is
+	// expected, never a level or a confirmation.
+	qt.Check(t, qt.Equals(str(ev.Attributes["requested_level"]), "QES"))
+	expected, ok := ev.Attributes["baseline_expected"].(bool)
 	qt.Check(t, qt.IsTrue(ok))
-	qt.Check(t, qt.IsTrue(confirmed))
+	qt.Check(t, qt.IsTrue(expected))
+
+	for _, gone := range []string{"signature_level", "baseline_confirmed"} {
+		_, present := ev.Attributes[gone]
+		qt.Check(t, qt.IsFalse(present), qt.Commentf("%s on signing.applied", gone))
+	}
+
 	qt.Check(t, qt.Equals(str(ev.Attributes[eidas.AttrSimpleSignRef]), "ss-ref-9"))
+}
+
+func TestValidationPerformed_CarriesTheValidatorsLevel(t *testing.T) {
+	tr := &captureTransport{}
+	em := newEmitter(tr, "")
+
+	withCtx(t, func(ctx *azugo.Context) {
+		_ = em.ValidationPerformed(ctx, eidas.Validation{
+			EnvelopeID:     "env-1",
+			Passed:         true,
+			SignatureLevel: "ADESIG_QC",
+		})
+	})
+
+	_, ev := tr.last()
+	qt.Assert(t, qt.IsNotNil(ev))
+	qt.Check(t, qt.Equals(str(ev.Attributes["signature_level"]), "ADESIG_QC"))
+
+	withCtx(t, func(ctx *azugo.Context) {
+		_ = em.ValidationPerformed(ctx, eidas.Validation{EnvelopeID: "env-2", Passed: true})
+	})
+
+	_, ev = tr.last()
+	qt.Assert(t, qt.IsNotNil(ev))
+
+	_, present := ev.Attributes["signature_level"]
+	qt.Check(t, qt.IsFalse(present))
 }
 
 func TestValidationPerformed_FailMapsOutcome(t *testing.T) {

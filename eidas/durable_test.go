@@ -10,7 +10,7 @@ import (
 	"azugo.io/azugo"
 	"github.com/go-quicktest/qt"
 
-	"github.com/gmb-lib/go-eidas-audit/eidas"
+	"github.com/gmb-lib/go-eidas-audit/v2/eidas"
 	"github.com/gmb-lib/go-platform-kit/broker"
 )
 

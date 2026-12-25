@@ -4,6 +4,67 @@ Notable changes to this library, newest first. Versions are git tags; this file 
 for whoever bumps the dependency — what changed, and what it means for code that already
 uses it.
 
+## v2.0.0
+
+**The evidence record no longer states a signature level that nothing checked, and a buffered event is
+no longer given up.** The first changes the attributes written into the chain and the Go field names, so
+the module path gains `/v2`.
+
+### Changed
+
+- **Import path** `github.com/gmb-lib/go-eidas-audit/v2` (was `github.com/gmb-lib/go-eidas-audit`).
+- **`signing.applied`:** the attribute `signature_level` is now `requested_level`, and
+  `baseline_confirmed` is now `baseline_expected`. In Go: `Signature.Level` → `Signature.RequestedLevel`,
+  `Signature.BaselineConfirmed` → `Signature.BaselineExpected`, `AttrBaselineConfirmed` →
+  `AttrBaselineExpected`, and the new `AttrRequestedLevel`.
+- **`LevelQES`, `LevelAdES` and `LevelSeal`** name what was asked for, not what the signature is. Their
+  values are unchanged.
+- **`AttrSignatureLevel`** (`signature_level`) is now written on `signing.validation` only.
+
+### Added
+
+- **`Validation.SignatureLevel`:** the level the validator found, as its own code, unchanged. Left out of
+  the event when empty.
+
+### Delivery from the outbox
+
+- **The drainer retries without limit.** It used to drop an event after 5 tries, so a broker outage of a few
+  seconds lost every event buffered in it. `Options.MaxRetries` and `DefaultMaxRetries` still compile and do nothing.
+- **The wait between tries starts at 1s (was 500ms) and doubles up to 5 minutes (was 30s).**
+- **The outbox now fills during a long outage.** Once it is full, each `Emit` tries the broker itself and, failing,
+  returns an error. A failed try takes as long as the publish needs to time out; for the next 30 seconds `Emit` then
+  returns the error at once, so one request waits at most once. Size the capacity for the outage you want to ride
+  out, and treat the error as something to log, not to fail the request on.
+- **An event that can never be published** (not a valid envelope, does not encode, over the broker's message limit)
+  is logged once, counted as the new `refused` outcome, handed to `DeadLetter` and, with a `FileOutbox`, kept in
+  `<spool>/refused/`.
+- **`Close` and `Flush` no longer drop what the broker does not take.** It stays in the outbox; `Flush` returns an
+  error (it returned `nil`) and stops after three failures in a row. What a `MemoryOutbox` still holds after `Close`
+  goes to `DeadLetter` and one error line gives the number.
+- **A stop no longer waits out a publish that hangs:** it is left after 100 ms and the event is put back. It may still
+  arrive, so it can be published twice; the sink takes an `event_id` once.
+- **A `FileOutbox` removes a file only after it was read and decoded.** It used to remove a file it could not read and
+  lose the event without a line. `Dequeue` returns an error for an unreadable or undecodable file.
+- **Log lines:** records waiting are reported at most once every 15 minutes (error level once the oldest is over an
+  hour old); drops on a full outbox are reported by number; a dropped event is logged at error level (was warning).
+- Cancelling the drainer's context while the broker was away could keep `Drain` running.
+
+### Fixed
+
+- **A buffered or dead-lettered event no longer changes with a later request.** Values a handler read off the request
+  point into a buffer the server reuses, so a `MemoryOutbox` or a `DeadLetter` sink could come to hold what the next
+  request on the connection carried. The emitter now copies an event before it buffers it. (A `FileOutbox` wrote it at
+  once and was not affected.)
+
+### What a consumer must change
+
+- Change the import path and require `/v2`.
+- Rename the two fields where `SignatureApplied` is called.
+- Pass the validator's level to `ValidationPerformed`, where you have it.
+- **Whatever reads the chain** must read `requested_level` and `baseline_expected` on `signing.applied`.
+  Events already written keep the old names, so a reader of old and new events sees both: there,
+  `signature_level` on `signing.applied` was the level asked for, not a finding.
+
 ## v1.5.0
 
 **Brings Azugo v0.53** (through go-platform-kit v1.16.0). No source change in this library.
