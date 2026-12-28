@@ -4,6 +4,23 @@ Notable changes to this library, newest first. Versions are git tags; this file 
 for whoever bumps the dependency — what changed, and what it means for code that already
 uses it.
 
+## v2.1.0
+
+**A signature that was made and not stored can be recorded.** Additive: the events already written do not change.
+
+### Added
+
+- **`Emitter.SignatureDiscarded(ctx, signature, reason)`:** writes `signing.applied` with the outcome **failure**, for a
+  signature that was made at the provider and not stored. Its attributes are `slot`, `state_ref`, `signature_format`,
+  `requested_level` and `reason`; an empty one is left out. A blank `reason` is refused and nothing is recorded.
+- **`Signature.StateRef`:** the signing attempt the signature came from. `SignatureApplied` writes it as `state_ref`
+  too, when it is set.
+
+### What to check
+
+- A reader of the trail that takes every `signing.applied` for a signature on a document must read the outcome: with
+  `failure`, nothing was stored.
+
 ## v2.0.0
 
 **The evidence record no longer states a signature level that nothing checked, and a buffered event is

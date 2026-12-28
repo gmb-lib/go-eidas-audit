@@ -92,6 +92,21 @@ checked the signature yet. The level a validator found is `signature_level` on
 For events not covered by a helper, use the `Emit` escape hatch — it defaults the category
 to `signing` and runs the same fat/PII + token sanitization before publishing.
 
+A signature that was made at the provider and then not stored (what it was to sign was cancelled
+meanwhile, say) is recorded as `signing.applied` with the outcome **failure** and the reason, so
+read the outcome before taking the event for a signature on a document:
+
+```go
+audit.SignatureDiscarded(ctx, eidas.Signature{
+    Actor:          broker.Actor{ID: signer, Type: "user"},
+    EnvelopeID:     env.ID,
+    Slot:           slot.ID,
+    StateRef:       job.ID, // the signing attempt
+    Format:         eidas.FormatPAdES,
+    RequestedLevel: eidas.LevelQES,
+}, reason) // a short code, such as the producer's error code; never free text about a person
+```
+
 ## Durable emission
 
 Give the emitter an `Outbox` and `Emit` spools the event and returns; `Drain` publishes it in
@@ -164,7 +179,7 @@ One typed helper per eIDAS-audit material event:
 | `AuthAssurance` | `signing.assurance` |
 | `SigningInitiated` | `signing.initiated` |
 | `ProviderRedirect` / `ProviderCallback` | `signing.redirect` / `signing.callback` |
-| `SignatureApplied` | `signing.applied` |
+| `SignatureApplied` / `SignatureDiscarded` | `signing.applied` (outcome success / failure) |
 | `ValidationPerformed` | `signing.validation` |
 | `EnvelopeTransition` | `envelope.transition` |
 | `CoSignerInvited` | `envelope.cosigner_invited` |

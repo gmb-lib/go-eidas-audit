@@ -20,7 +20,8 @@ const (
 	EventProviderRedirect = "signing.redirect"
 	// EventProviderCallback — the LVRTC / Entrust callback returned.
 	EventProviderCallback = "signing.callback"
-	// EventSignatureApplied — a signature was applied to a slot.
+	// EventSignatureApplied — a signature was applied to a slot. With the outcome
+	// failure: a signature was made and not stored, and attribute reason says why.
 	EventSignatureApplied = "signing.applied"
 	// EventValidationPerformed — a validation pass was performed on a document.
 	EventValidationPerformed = "signing.validation"
