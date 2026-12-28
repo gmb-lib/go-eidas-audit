@@ -457,7 +457,10 @@ type Signature struct {
 	Actor      broker.Actor
 	EnvelopeID string
 	Slot       string
-	Format     SignatureFormat
+	// StateRef names the signing attempt the signature came from, such as the job
+	// that drove it (a reference, never a token). Left out of the event when empty.
+	StateRef string
+	Format   SignatureFormat
 	// RequestedLevel is the level the producer asked for. Nothing has checked the
 	// signature when this event is written; what a validator found is recorded by
 	// Validation.SignatureLevel.
@@ -473,11 +476,10 @@ type Signature struct {
 // SignatureApplied records a signature being applied to a slot, with lean
 // references to the LVRTC-held evidence (no certificates or digests).
 func (e *Emitter) SignatureApplied(ctx *azugo.Context, s Signature) error {
-	ev := signing(EventSignatureApplied, broker.OpSign, broker.OutcomeSuccess)
-	ev.Actor = actor(s.Actor)
-	ev.Resource = &broker.Resource{Type: ResourceEnvelope, ID: s.EnvelopeID}
+	ev := signatureApplied(s, broker.OutcomeSuccess)
 	ev.Attributes = compact(map[string]any{
 		AttrSlot:                  s.Slot,
+		AttrStateRef:              s.StateRef,
 		AttrSignatureFormat:       string(s.Format),
 		AttrRequestedLevel:        string(s.RequestedLevel),
 		AttrSimpleSignRef:         s.SimpleSignRef,
@@ -486,6 +488,38 @@ func (e *Emitter) SignatureApplied(ctx *azugo.Context, s Signature) error {
 	})
 
 	return e.Emit(ctx, ev)
+}
+
+// SignatureDiscarded records a signature that was made at the provider and not
+// stored: signing.applied with the outcome failure and the reason, such as an
+// error code of the producer. A blank reason is refused and nothing is recorded.
+// Of s, the event takes the actor, envelope, slot, state reference, format and
+// requested level; the references and expectations of a stored signature are
+// left out.
+func (e *Emitter) SignatureDiscarded(ctx *azugo.Context, s Signature, reason string) error {
+	if strings.TrimSpace(reason) == "" {
+		return errors.New("eidas: a discarded signature needs a reason")
+	}
+
+	ev := signatureApplied(s, broker.OutcomeFailure)
+	ev.Attributes = compact(map[string]any{
+		AttrSlot:            s.Slot,
+		AttrStateRef:        s.StateRef,
+		AttrSignatureFormat: string(s.Format),
+		AttrRequestedLevel:  string(s.RequestedLevel),
+		AttrReason:          reason,
+	})
+
+	return e.Emit(ctx, ev)
+}
+
+// signatureApplied is the signing.applied envelope of s, without its attributes.
+func signatureApplied(s Signature, outcome broker.Outcome) *broker.Envelope {
+	ev := signing(EventSignatureApplied, broker.OpSign, outcome)
+	ev.Actor = actor(s.Actor)
+	ev.Resource = &broker.Resource{Type: ResourceEnvelope, ID: s.EnvelopeID}
+
+	return ev
 }
 
 // Validation is a validation-performed event.
