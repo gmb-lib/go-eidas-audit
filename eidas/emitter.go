@@ -43,6 +43,15 @@ const flushGiveUp = 3
 // drainer or a shutdown has run out of time.
 const abandonAfter = 100 * time.Millisecond
 
+// closeGrace is how long Close waits for a stopped drainer once its context has
+// ended: abandonAfter for the publish in progress, and the rest for the outbox
+// to have the event back, with the disk syncs that takes.
+const closeGrace = 500 * time.Millisecond
+
+// flushRecheck is how often Flush, waiting for the drainer to leave the outbox,
+// looks whether anything is still in it.
+const flushRecheck = 10 * time.Millisecond
+
 // fullReportInterval is the least time between two log lines about events
 // dropped because the outbox is full.
 const fullReportInterval = time.Minute
@@ -77,9 +86,10 @@ const (
 
 // DeadLetterFunc receives an event the Emitter gives up on (the outbox is full
 // or cannot take it and the synchronous publish failed too, it can never be
-// published, or the emitter is closed with it still in a MemoryOutbox) so the
-// service can persist it out-of-band instead of losing legal evidence. It must
-// not block for long and must not panic.
+// published, the emitter is closed with it still in a MemoryOutbox, or it could
+// not be published once Close had begun and the outbox ends with the process) so
+// the service can persist it out-of-band instead of losing legal evidence. It
+// must not block for long and must not panic.
 type DeadLetterFunc func(rec *broker.Envelope)
 
 // Emitter publishes eIDAS-audit signing-evidence events. Construct one per
@@ -111,6 +121,20 @@ type Emitter struct {
 	fullDropped  int
 	fullReported time.Time
 
+	// closing: Close has begun.
+	closing atomic.Bool
+
+	// For an outbox that ends with the process only: held for reading around a
+	// look at closing or emptied and the Enqueue that follows it, and for writing
+	// to set them, so that no record goes into the outbox after the last one who
+	// would empty it. Never held while the broker is waited for.
+	closeMu sync.RWMutex
+	emptied bool // Close has emptied a MemoryOutbox
+
+	// reading is held by the one consumer in the outbox, the drainer or a flush,
+	// so that two never wait for one event.
+	reading chan struct{}
+
 	// Drain lifecycle (owned by Drain / Close).
 	lcMu      sync.Mutex
 	draining  bool
@@ -122,8 +146,9 @@ type Emitter struct {
 type Options struct {
 	// Outbox makes emission durable + non-blocking: Emit spools the event and
 	// returns, and a background Drain publishes it. The shipped FileOutbox is
-	// crash-safe; the default (nil here) is the legacy synchronous publish, which
-	// is NOT durable. Production signing services should supply a FileOutbox.
+	// safe against a crash and a power cut; the default (nil here) is the legacy
+	// synchronous publish, which is NOT durable. Production signing services
+	// should supply a FileOutbox.
 	Outbox Outbox
 	// Logger is used for drop/lifecycle warnings. Defaults to a no-op logger.
 	Logger *zap.Logger
@@ -166,7 +191,7 @@ func New(pub *broker.Publisher, topic string, opts Options) *Emitter {
 	}
 
 	if opts.Outbox == nil {
-		log.Warn("eidas-audit: no outbox configured — signing-evidence events publish synchronously and are NOT durable; supply a durable Outbox (e.g. FileOutbox via EIDAS_AUDIT_OUTBOX_DIR) for production")
+		log.Warn("eidas-audit: no outbox configured — signing-evidence events publish synchronously and are NOT durable; supply a durable Outbox (e.g. FileOutbox) for production")
 	}
 
 	return &Emitter{
@@ -178,17 +203,27 @@ func New(pub *broker.Publisher, topic string, opts Options) *Emitter {
 		retryBackoff: retryBackoff,
 		wait:         sleep,
 		now:          time.Now,
+		reading:      make(chan struct{}, 1),
 	}
 }
 
 // Emit is the escape hatch for events not covered by a typed helper. It tags the
-// envelope as a signing event when no category is set, strips fat/PII attribute
-// keys, then stamps the event id / occurrence time / correlation from ctx and
-// validates. With a durable Outbox it spools the (now frozen) event and returns
-// without touching the broker — so the request path never blocks on NATS and the
-// event survives a crash; the background Drain publishes it. Without an outbox it
-// publishes synchronously. Prefer the typed helpers — they fix the event_type and
-// attribute shape so the chain stays consistent.
+// envelope as a signing event when no category is set, strips the attributes
+// whose names mark certificates, revocation and archive material, keys, digests
+// or document bytes, and cuts long strings. It does not look for personal data: a
+// name or an e-mail address a caller puts there goes through. It then stamps the
+// event id / occurrence time / correlation from ctx and validates. With a durable
+// Outbox it spools the (now frozen) event and returns without touching the broker
+// — so the request path never blocks on NATS and the event survives a crash; the
+// background Drain publishes it. Without an outbox it publishes synchronously.
+// Prefer the typed helpers — they fix the event_type and attribute shape so the
+// chain stays consistent.
+//
+// A DurableOutbox (such as FileOutbox) takes an event in this way at any time,
+// also while Close runs and after it; what Close did not send, the next run
+// sends. With any other outbox an event given once Close has begun is published
+// at once, and when that fails Emit answers an error that wraps ErrClosed and
+// hands the event to DeadLetter.
 func (e *Emitter) Emit(ctx *azugo.Context, ev *broker.Envelope) error {
 	if e == nil || e.pub == nil {
 		return errors.New("eidas: emitter has no publisher")
@@ -223,11 +258,22 @@ func (e *Emitter) Emit(ctx *azugo.Context, ev *broker.Envelope) error {
 	ev = detach(ev)
 
 	// Durable-first: spool locally and return immediately; the drainer publishes.
-	if err := e.outbox.Enqueue(ev); err != nil {
+	refused, err := e.enqueue(ev)
+	if refused {
+		return e.emitClosing(ctx, ev)
+	}
+
+	if err != nil {
 		// The spool is full or the disk is failing. Do NOT silently drop legal
 		// evidence: attempt a synchronous publish (the event is already stamped
-		// and validated). Only if that also fails do we dead-letter.
-		if pErr := e.publishInline(ctx, ev); pErr != nil {
+		// and validated). Only if that also fails do we dead-letter. Once Close
+		// has begun the broker is tried whatever an earlier try said.
+		publish := e.publishInline
+		if e.closing.Load() {
+			publish = e.publish
+		}
+
+		if pErr := publish(ctx, ev); pErr != nil {
 			cause := errors.Join(err, pErr)
 
 			switch reason, never := unpublishable(ev, pErr); {
@@ -249,6 +295,53 @@ func (e *Emitter) Emit(ctx *azugo.Context, ev *broker.Envelope) error {
 	e.reportFull(false)
 
 	return nil
+}
+
+// durable reports whether what the outbox holds outlives the process.
+func (e *Emitter) durable() bool {
+	d, ok := e.outbox.(DurableOutbox)
+
+	return ok && d.Durable()
+}
+
+// enqueue puts ev into the outbox. An outbox that ends with the process takes
+// nothing once Close has begun, since nothing may drain it any more; refused is
+// then true.
+func (e *Emitter) enqueue(ev *broker.Envelope) (refused bool, err error) {
+	if e.durable() {
+		return false, e.outbox.Enqueue(ev)
+	}
+
+	e.closeMu.RLock()
+	defer e.closeMu.RUnlock()
+
+	if e.closing.Load() {
+		return true, nil
+	}
+
+	return false, e.outbox.Enqueue(ev)
+}
+
+// emitClosing delivers an event that an outbox ending with the process no longer
+// takes. The broker is tried whatever an earlier try said (see inlineHold), and
+// what it does not take is told to the caller.
+func (e *Emitter) emitClosing(ctx context.Context, ev *broker.Envelope) error {
+	pErr := e.publish(ctx, ev)
+	if pErr == nil {
+		return nil
+	}
+
+	cause := errors.Join(ErrClosed, pErr)
+
+	if reason, never := unpublishable(ev, pErr); never {
+		e.refuse(ev, reason, cause)
+
+		return fmt.Errorf("eidas: evidence not published: %w", cause)
+	}
+
+	e.drop(ev, "the emitter is closed and the publish failed", cause)
+
+	return fmt.Errorf("eidas: evidence not published: %w", cause)
 }
 
 // publishInline is publish on the request path, for an event the outbox did not
@@ -700,14 +793,15 @@ const MaxAttrValueLen = 256
 
 // forbiddenAttrKeys are attribute-key fragments that signal "fat" cryptographic
 // or document payloads the lean eIDAS-audit store must never hold. They are
-// stripped defensively; typed helpers never produce them.
+// stripped defensively; typed helpers never produce them. None of them names a
+// person's data.
 var forbiddenAttrKeys = []string{
 	"certificate", "cert_", "ocsp", "crl", "digest",
 	"document_bytes", "content_bytes", "file_bytes", "validation_blob",
 	"archive", "private_key", "signature_bytes", "pdf_bytes",
 }
 
-// sanitize drops any attribute whose key names a forbidden fat/PII payload and
+// sanitize drops any attribute whose key names a forbidden fat payload and
 // truncates string values to MaxAttrValueLen runes. It never mutates the input
 // map — a sanitized copy is returned when anything must change, so caller-owned
 // maps stay intact. The publisher additionally strips bearer-token-shaped keys
@@ -800,12 +894,22 @@ func compact(attrs map[string]any) map[string]any {
 // handed to the DeadLetter sink when one is configured.
 //
 // A buffered event the outbox cannot hand out is waited for in the same way.
+//
+// A Drain called once Close has begun returns at once.
 func (e *Emitter) Drain(ctx context.Context) {
 	if e == nil || e.outbox == nil {
 		return
 	}
 
 	e.lcMu.Lock()
+	// Looked at under lcMu: Close sets closing before it looks for a drainer to
+	// stop, so it either stops this one or this one sees it.
+	if e.closing.Load() {
+		e.lcMu.Unlock()
+
+		return
+	}
+
 	if e.draining {
 		e.lcMu.Unlock()
 		e.log.Warn("eidas-audit: Drain already running; ignoring duplicate call")
@@ -865,7 +969,7 @@ func (e *Emitter) drain(ctx context.Context) {
 		} else {
 			var err error
 
-			rec, err = e.outbox.Dequeue(ctx)
+			rec, err = e.dequeue(ctx)
 
 			switch {
 			case err == nil:
@@ -901,7 +1005,7 @@ func (e *Emitter) drain(ctx context.Context) {
 			e.refuse(rec, reason, err)
 		default:
 			if backErr := e.putBack(rec); backErr != nil {
-				if len(held) == 0 && !errors.Is(backErr, ErrOutboxFull) {
+				if len(held) == 0 && !errors.Is(backErr, ErrOutboxFull) && !errors.Is(backErr, ErrClosed) {
 					e.log.Warn("eidas-audit: the outbox cannot take an event back; it is held in memory", zap.Error(backErr))
 				}
 
@@ -931,6 +1035,44 @@ func (e *Emitter) drain(ctx context.Context) {
 		}
 
 		backoff, oldest = e.retryBackoff, time.Time{}
+	}
+}
+
+// dequeue is the drainer's Dequeue, as the outbox's one consumer.
+func (e *Emitter) dequeue(ctx context.Context) (*broker.Envelope, error) {
+	select {
+	case e.reading <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+
+	defer func() { <-e.reading }()
+
+	return e.outbox.Dequeue(ctx)
+}
+
+// take is Flush's Dequeue, as the outbox's one consumer. It does not wait for an
+// event that another consumer has had: ok is false when the outbox holds none.
+func (e *Emitter) take(ctx context.Context) (rec *broker.Envelope, ok bool, err error) {
+	for {
+		select {
+		case e.reading <- struct{}{}:
+			defer func() { <-e.reading }()
+
+			if e.outbox.Len() == 0 {
+				return nil, false, nil
+			}
+
+			rec, err = e.outbox.Dequeue(ctx)
+
+			return rec, true, err
+		case <-ctx.Done():
+			return nil, false, ctx.Err()
+		case <-time.After(flushRecheck):
+			if e.outbox.Len() == 0 {
+				return nil, false, nil
+			}
+		}
 	}
 }
 
@@ -996,8 +1138,19 @@ type setAsider interface {
 	setAside(rec *broker.Envelope) error
 }
 
-// putBack returns an event that is still to be published to the outbox.
+// putBack returns an event that is still to be published to the outbox. A
+// MemoryOutbox that Close has emptied takes nothing back, and putBack answers
+// ErrClosed.
 func (e *Emitter) putBack(rec *broker.Envelope) error {
+	if _, mem := e.outbox.(*MemoryOutbox); mem {
+		e.closeMu.RLock()
+		defer e.closeMu.RUnlock()
+
+		if e.emptied {
+			return ErrClosed
+		}
+	}
+
 	if r, ok := e.outbox.(restorer); ok {
 		return r.restore(rec)
 	}
@@ -1125,7 +1278,15 @@ func (e *Emitter) Flush(ctx context.Context) error {
 		default:
 		}
 
-		rec, err := e.outbox.Dequeue(ctx)
+		rec, ok, err := e.take(ctx)
+		if !ok {
+			if err != nil {
+				return err
+			}
+
+			break
+		}
+
 		if err != nil {
 			if ctx.Err() != nil {
 				return err
@@ -1167,16 +1328,36 @@ func (e *Emitter) Flush(ctx context.Context) error {
 }
 
 // Close stops the background drainer (if running), waits for it to exit, then
-// flushes the outbox — the single shutdown call. It is bounded by ctx and is a
-// no-op when the Emitter has no outbox.
+// flushes the outbox — the single shutdown call. It is a no-op when the Emitter
+// has no outbox.
+//
+// ctx bounds the waiting for the drainer and the broker. Once it has ended,
+// Close still waits up to 500 ms for the drainer to put back the event it holds.
+// Calls of the outbox and of DeadLetter are not cut short, and with an outbox
+// that is not a DurableOutbox Close also waits for the Enqueue calls Emit has
+// under way.
 //
 // What the broker did not take stays in the outbox, which keeps it for the next
 // run when it is durable. A MemoryOutbox ends with the process, so what it
 // still holds is handed to the DeadLetter sink, counted as dropped and logged
 // with its number.
+//
+// Emit may still be called (see Emit): a DurableOutbox goes on taking events,
+// and with any other outbox Emit publishes them itself. Close does not wait for
+// those publishes.
 func (e *Emitter) Close(ctx context.Context) error {
 	if e == nil || e.outbox == nil {
 		return nil
+	}
+
+	if e.durable() {
+		e.closing.Store(true)
+	} else {
+		// Waits for the events on their way into the outbox, which Flush then
+		// sends.
+		e.closeMu.Lock()
+		e.closing.Store(true)
+		e.closeMu.Unlock()
 	}
 
 	e.lcMu.Lock()
@@ -1189,6 +1370,13 @@ func (e *Emitter) Close(ctx context.Context) error {
 		select {
 		case <-done:
 		case <-ctx.Done():
+			// A stopped drainer needs abandonAfter to give up a publish and put
+			// its event back; leaving before that would lose the event.
+			select {
+			case <-done:
+			case <-time.After(closeGrace):
+			}
+
 			e.abandon()
 
 			return ctx.Err()
@@ -1214,25 +1402,39 @@ func (e *Emitter) abandon() {
 		return
 	}
 
-	lost := 0
+	lost := e.empty(mem)
+	for _, rec := range lost {
+		incEmit(outcomeDropped)
+
+		if e.deadLetter != nil {
+			e.deadLetter(rec)
+		}
+	}
+
+	if len(lost) > 0 {
+		e.log.Error("eidas-audit: closed with events in the in-memory outbox; only a dead-letter sink can have kept them",
+			zap.Int("count", len(lost)), zap.Bool("dead_letter", e.deadLetter != nil))
+	}
+}
+
+// empty takes everything out of mem and closes it to records put back. It takes
+// them as the outbox's one consumer: a flush under way must not wait for one.
+func (e *Emitter) empty(mem *MemoryOutbox) []*broker.Envelope {
+	e.reading <- struct{}{}
+	defer func() { <-e.reading }()
+
+	e.closeMu.Lock()
+	e.emptied = true
+	e.closeMu.Unlock()
+
+	var recs []*broker.Envelope
 
 	for {
 		select {
 		case rec := <-mem.ch:
-			lost++
-
-			incEmit(outcomeDropped)
-
-			if e.deadLetter != nil {
-				e.deadLetter(rec)
-			}
+			recs = append(recs, rec)
 		default:
-			if lost > 0 {
-				e.log.Error("eidas-audit: closed with events in the in-memory outbox; only a dead-letter sink can have kept them",
-					zap.Int("count", lost), zap.Bool("dead_letter", e.deadLetter != nil))
-			}
-
-			return
+			return recs
 		}
 	}
 }
@@ -1262,7 +1464,8 @@ func (e *Emitter) dropFull(rec *broker.Envelope) {
 	e.fullDropped++
 	e.fullMu.Unlock()
 
-	e.reportFull(false)
+	// Once Close has begun there may be no later line: say it now.
+	e.reportFull(e.closing.Load())
 
 	if e.deadLetter != nil {
 		e.deadLetter(rec)

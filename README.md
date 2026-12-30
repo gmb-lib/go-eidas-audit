@@ -21,6 +21,8 @@ the signing topic. Async is fine here — **integrity, not latency**, is the pri
 > evidence — material events + references. It must **never** carry certificates, digests,
 > OCSP/CRL, archive material, full validation blobs, or document bytes. The emitter strips
 > such "fat" attribute keys defensively, and the publisher strips bearer-token-shaped keys.
+> Both go by the names of the attributes. Neither looks for personal data: a name or an e-mail
+> address put into an event goes into the trail.
 
 ## Install
 
@@ -90,7 +92,7 @@ checked the signature yet. The level a validator found is `signature_level` on
 `signing.validation`, left out when the producer has none.
 
 For events not covered by a helper, use the `Emit` escape hatch — it defaults the category
-to `signing` and runs the same fat/PII + token sanitization before publishing.
+to `signing` and takes out the same "fat" and token-shaped attribute keys before publishing.
 
 A signature that was made at the provider and then not stored (what it was to sign was cancelled
 meanwhile, say) is recorded as `signing.applied` with the outcome **failure** and the reason, so
@@ -143,6 +145,18 @@ at `Close` for the rest). Such a call takes as long as the failing publish does;
 emits in a second, times the seconds the broker may be away. A `FileOutbox` keeps one file for
 each event: allow one filesystem block (typically 4 KiB) and one inode for each.
 
+### What a FileOutbox writes
+
+Each file is synced to the disk before it is renamed into the spool directory, and the directory
+after it, so a buffered event is there after a power cut. That is two syncs on the request path
+for every event. When the disk refuses one of them, no file is left and `Emit` goes on as with a
+full outbox: it publishes the event itself. On Windows, and on a file system that cannot sync a
+directory, only the file is synced. Callers of `Emit` queue behind one lock while a file is
+synced.
+
+The removal of a file is not synced. After a power cut, an event already published can therefore
+be sent once more; a receiver tells it by its `event_id`.
+
 ### Files the outbox cannot hand out
 
 A spool file is removed only after it was read and decoded. One that **cannot be read** (no file
@@ -166,6 +180,19 @@ buffered once more within its context, giving up after three failures in a row. 
 `FileOutbox` what the broker did not take stays on disk for the next run. A `MemoryOutbox` ends
 with the process: what it holds goes to `DeadLetter`, is counted as `dropped` and logged with its
 number. A process that is **killed** during a publish loses the event being published.
+
+**`Emit` may still be called** while `Close` runs and after it, by a request that has not ended
+yet. A `FileOutbox` takes such an event as at any other time, without waiting for the broker, and
+the next start sends what `Close` did not. With an outbox that ends with the process the event is
+published at once; when that fails, `Emit` returns an error that wraps `ErrClosed` and the event
+goes to `DeadLetter`. An outbox of your own says that it outlives the process by implementing
+`DurableOutbox`; without it, it is treated as one that does not. `Close` does not wait for these
+publishes, so stop the HTTP server first where you can. A `Drain` called once `Close` has begun
+returns at once.
+
+The context given to `Close` bounds the waiting for the drainer and the broker. Once it has
+ended, `Close` still waits up to 500 ms for the drainer to put back the event it holds. Calls of
+the outbox and of `DeadLetter` are not cut short.
 
 ## Events
 
