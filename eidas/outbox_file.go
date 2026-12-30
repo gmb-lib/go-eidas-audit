@@ -20,12 +20,19 @@ import (
 // is one JSON file in a spool directory, so events written on the request path
 // survive a crash/redeploy and are re-published by the drainer after restart
 // (construct the FileOutbox over the same directory). Use it — or a DB-backed
-// Outbox — in production instead of the non-durable MemoryOutbox default.
+// Outbox — in production instead of the non-durable MemoryOutbox.
+//
+// A file is synced to the disk before it is renamed into the spool directory,
+// and the directory after it, so a record Enqueue has taken is there after a
+// power cut. When one of these calls fails, Enqueue answers the error and leaves
+// no file. On Windows, and on a file system that cannot sync a directory, only
+// the file is synced.
 //
 // Ordering is FIFO (file names sort by enqueue time). A record is removed from
 // disk when Dequeue hands it to the drainer, and written again at the back of
-// the queue as soon as a publish of it fails, so the loss window is a crash
-// during a publish.
+// the queue as soon as a publish of it fails, so it can be lost when the process
+// ends during that publish. The removal is not synced: after a power cut an
+// event already published can be there again and be sent once more.
 //
 // A file is removed only after it was read and decoded. One that cannot be read
 // stays where it is, goes to the back of the queue and Dequeue returns an
@@ -56,6 +63,14 @@ const (
 	refusedDir  = "refused"
 )
 
+// The calls that bring a record to the disk, replaceable by a test.
+var (
+	syncFile   = (*os.File).Sync
+	renameFile = os.Rename
+	removeFile = os.Remove
+	syncDir    = syncDirectory
+)
+
 // spoolError is a spool file that was not handed out.
 type spoolError struct {
 	file string
@@ -80,8 +95,25 @@ func NewFileOutbox(dir string, capacity int) (*FileOutbox, error) {
 		capacity = DefaultOutboxCapacity
 	}
 
+	// The folder levels that are not there yet, the outermost first.
+	var made []string
+
+	for level := filepath.Clean(dir); ; level = filepath.Dir(level) {
+		if _, err := os.Stat(level); !errors.Is(err, fs.ErrNotExist) || level == filepath.Dir(level) {
+			break
+		}
+
+		made = append([]string{level}, made...)
+	}
+
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("eidas-audit: create outbox spool dir: %w", err)
+	}
+
+	// Each new folder's own entry. A parent the service may not open is left to
+	// the system.
+	for _, level := range made {
+		_ = syncDir(filepath.Dir(level))
 	}
 
 	entries, err := os.ReadDir(dir)
@@ -115,8 +147,11 @@ func NewFileOutbox(dir string, capacity int) (*FileOutbox, error) {
 	return &FileOutbox{dir: dir, capacity: capacity, names: names, unread: map[string]bool{}, notify: make(chan struct{}, 1)}, nil
 }
 
-// Enqueue durably buffers rec (write-to-temp + rename), returning ErrOutboxFull
-// when at capacity.
+// Durable reports that a spool file is still there after the process has ended.
+func (o *FileOutbox) Durable() bool { return true }
+
+// Enqueue durably buffers rec (write-to-temp + sync + rename), returning
+// ErrOutboxFull when at capacity.
 func (o *FileOutbox) Enqueue(rec *broker.Envelope) error {
 	return o.add(rec, true)
 }
@@ -138,6 +173,11 @@ func (o *FileOutbox) setAside(rec *broker.Envelope) error {
 		return fmt.Errorf("eidas-audit: create refused dir: %w", err)
 	}
 
+	// The refused folder's own entry, in case it is new.
+	if err := syncDir(o.dir); err != nil {
+		return fmt.Errorf("eidas-audit: sync spool dir: %w", err)
+	}
+
 	o.mu.Lock()
 	defer o.mu.Unlock()
 
@@ -151,20 +191,50 @@ func (o *FileOutbox) nextName() string {
 	return fmt.Sprintf("%020d-%06d%s", time.Now().UnixNano(), o.seq, spoolSuffix)
 }
 
-// writeFile writes data whole or not at all (write-to-temp + rename).
+// writeFile writes data whole or not at all, and on the disk when it returns
+// nil: write-to-temp, sync, rename, sync of the folder.
 func writeFile(path string, data []byte) error {
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	if err := writeSynced(tmp, data); err != nil {
+		_ = os.Remove(tmp)
+
 		return fmt.Errorf("eidas-audit: write outbox record: %w", err)
 	}
 
-	if err := os.Rename(tmp, path); err != nil {
+	if err := renameFile(tmp, path); err != nil {
 		_ = os.Remove(tmp)
 
 		return fmt.Errorf("eidas-audit: commit outbox record: %w", err)
 	}
 
+	if err := syncDir(filepath.Dir(path)); err != nil {
+		// The caller is told the record was not taken, so it must not be there.
+		// When it cannot be taken away either, the next start sends it, and it
+		// may go out twice if the caller published it meanwhile: the error says
+		// both.
+		if rmErr := removeFile(path); rmErr != nil {
+			err = errors.Join(err, rmErr)
+		}
+
+		return fmt.Errorf("eidas-audit: sync outbox folder: %w", err)
+	}
+
 	return nil
+}
+
+// writeSynced writes data to the file path and brings it to the disk.
+func writeSynced(path string, data []byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600) //nolint:gosec // a name inside the spool directory
+	if err != nil {
+		return err
+	}
+
+	_, err = f.Write(data)
+	if err == nil {
+		err = syncFile(f)
+	}
+
+	return errors.Join(err, f.Close())
 }
 
 func (o *FileOutbox) add(rec *broker.Envelope, bounded bool) error {

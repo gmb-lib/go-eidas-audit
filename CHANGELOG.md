@@ -4,6 +4,40 @@ Notable changes to this library, newest first. Versions are git tags; this file 
 for whoever bumps the dependency — what changed, and what it means for code that already
 uses it.
 
+## v2.2.0
+
+**A `MemoryOutbox` no longer takes an event it will never send, and what the file outbox has taken survives a power
+cut.**
+
+### Changed
+
+- **`Emit` once `Close` has begun, with an outbox that ends with the process** (`MemoryOutbox`, or one without
+  `Durable()`), publishes the event at once instead of buffering it, so the call takes as long as a publish does.
+  Before, it answered no error and the event was never sent. When the publish fails, `Emit` returns an error and the
+  event goes to `DeadLetter`. With a `FileOutbox`, `Emit` does as before: the event is buffered and the next start
+  sends it.
+- **`FileOutbox` syncs each file before the rename and the folder after it.** `Emit` takes longer by these two syncs;
+  how much depends on the disk, and callers of `Emit` queue behind one lock while a file is synced. A sync that fails
+  is an `Enqueue` error, and no file is left. On Windows, and on a file system that cannot sync a folder, only the file
+  is synced.
+- **`Close` whose context has ended** waits up to 500 ms more for the drainer to put back the event it holds.
+- **`Drain` called once `Close` has begun** returns at once, and two consumers of the outbox no longer wait for one
+  event, one of them for ever.
+- The warning about a missing outbox no longer names a setting, and the comments say that sanitizing goes by
+  attribute names and does not look for personal data.
+
+### Added
+
+- **`ErrClosed`:** wrapped by the error `Emit` returns when, after `Close`, an event could not be published and the
+  outbox ends with the process.
+- **`DurableOutbox`:** an outbox whose records outlive the process says so with `Durable() bool`; `FileOutbox` does.
+
+### What to do
+
+- If you have an `Outbox` of your own that keeps records on disk or in a database, add `Durable()` to it. Without it,
+  an event given after `Close` is published at once and, while the broker is away, refused and handed to `DeadLetter`.
+- Stop taking requests before you call `Close`, and give `DeadLetter` a sink if you use a `MemoryOutbox`.
+
 ## v2.1.0
 
 **A signature that was made and not stored can be recorded.** Additive: the events already written do not change.

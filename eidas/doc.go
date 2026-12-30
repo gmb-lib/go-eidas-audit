@@ -17,18 +17,24 @@
 // Options / New) and emission becomes non-blocking AND durable: Emit freezes the
 // event (stamp + validate) and writes it to the local spool, so the request path
 // never blocks on the broker and the event survives a crash/redeploy; a
-// background Drain publishes it and Close flushes on shutdown. There is no limit
-// on the number of tries: the wait between them doubles up to five minutes. An
-// event that can never be published is set aside and logged (see
-// Emitter.Drain).
+// background Drain publishes it and Close flushes on shutdown. A DurableOutbox
+// (FileOutbox) takes events also while Close runs and after it, and the next run
+// sends what is left. With any other outbox Emit publishes an event itself once
+// Close has begun, and answers ErrClosed and hands it to DeadLetter when that
+// fails. There is no limit on the number of tries: the wait between them doubles
+// up to five minutes. An event that can never be published is set aside and
+// logged (see Emitter.Drain).
 // If a spool write fails (full / disk error) Emit falls back to a synchronous
 // publish rather than silently dropping evidence. Without an Outbox (NewEmitter)
 // emission is synchronous and NOT durable — dev/test only.
 //
 // At-least-once: the sink and JetStream dedupe on event_id, so a re-published
-// event is harmless. The one loss window is a crash during a publish: Dequeue
-// removes the spool file and a failed publish writes it again; closing the
-// window would need a delete-after-ack Outbox contract.
+// event is harmless. A spooled event can still be lost when the process ends
+// while the drainer or a flush is publishing it (Dequeue removes the spool file
+// and a failed publish writes it again), or while it is held in memory because
+// the disk would not take it back; closing that window would need a
+// delete-after-ack Outbox contract. An event the outbox did not take, which Emit
+// publishes itself, is lost when the process ends during that publish.
 //
 // # Lean / reference-only
 //
@@ -41,7 +47,9 @@
 // type, at-signing validation pass/fail, qualified-timestamp presence, the S3
 // ref + content hash of the signed file). It must never carry certificates,
 // digests, OCSP/CRL, archive material, full validation blobs, or document bytes;
-// the emitter strips such "fat" attribute keys defensively (see sanitize).
+// the emitter strips such "fat" attribute keys defensively (see sanitize). It
+// does not look for personal data: a name or an e-mail address a producer puts
+// into an event goes into the trail.
 //
 // GDPR-audit (GDPR personal-data access) and NIS2-audit (NIS2 security telemetry) are
 // separate mechanisms with their own libraries (go-gdpr-audit, go-sec-events) —
